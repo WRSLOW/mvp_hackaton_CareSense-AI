@@ -1,0 +1,8 @@
+﻿{
+  "servers": {
+    "devrelay-gateway": {
+      "command": "C:\\Users\\M-SI\\.devrelay\\bin\\dev_mlh_mcp_server.exe",
+      "args": []
+    }
+  }
+}
