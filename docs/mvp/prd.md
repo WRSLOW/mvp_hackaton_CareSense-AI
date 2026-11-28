@@ -241,10 +241,11 @@ hanya berdasarkan data simulasi.
 | F11 | LED Matrix Indicator          | P0       |
 | F12 | Event History                 | P0       |
 | F13 | Device Health Monitoring      | P0       |
+| F17 | Explicit Simulation Mode      | P0       |
+| F18 | Laptop Live WiFi Acquisition  | P0       |
 | F14 | 3D Security Observatory       | P1       |
 | F15 | CCTV Shortcut / External Link | P1       |
-| F16 | CSV Event Export              | P1       |
-| F17 | Explicit Simulation Mode      | P1       |
+| F16 | CSV Event Export              | P2       |
 
 Priority definition:
 
@@ -567,6 +568,7 @@ hackaton HLM/
 │   │   │   ├── main.py
 │   │   │   ├── config.py
 │   │   │   ├── schemas.py
+│   │   │   ├── wifi_reader.py
 │   │   │   ├── sensing.py
 │   │   │   ├── detector.py
 │   │   │   ├── security.py
@@ -683,16 +685,17 @@ meskipun tidak seluruhnya ditampilkan pada struktur di atas.
 
 ### 12.2 Backend Responsibilities
 
-| File         | Responsibility                              |
-| ------------ | ------------------------------------------- |
-| main.py      | Application, REST API, WebSocket            |
-| config.py    | Environment dan application configuration   |
-| schemas.py   | Request dan response data models            |
-| sensing.py   | Telemetry validation dan signal buffer      |
-| detector.py  | Calibration, features dan anomaly detection |
-| security.py  | Away Mode dan security state machine        |
-| storage.py   | SQLite dan event persistence                |
-| simulator.py | Explicit synthetic telemetry generator      |
+| File           | Responsibility                              |
+| -------------- | ------------------------------------------- |
+| main.py        | Application, REST API, WebSocket            |
+| config.py      | Environment dan application configuration   |
+| schemas.py     | Request dan response data models            |
+| wifi_reader.py | Windows WiFi acquisition (`netsh`) & parser |
+| sensing.py     | Telemetry validation, source & signal buffer|
+| detector.py    | Calibration, features dan anomaly detection |
+| security.py    | Away Mode dan security state machine        |
+| storage.py     | SQLite (`sqlite3`) event persistence        |
+| simulator.py   | Explicit synthetic telemetry generator      |
 
 ### 12.3 Frontend Responsibilities
 
@@ -740,34 +743,32 @@ Acceptance Criteria:
   diterima dalam batas waktu yang ditetapkan.
 - Data lama tidak dianggap sebagai kondisi keamanan terkini.
 
-### FR-02 — RSSI Acquisition
+### FR-02 — RSSI Acquisition (Laptop-First & Arduino UNO Q)
 
 Priority: P0
 
 Description:
 
-Arduino UNO Q harus membaca kekuatan sinyal WiFi yang diterima
-melalui interface jaringan yang tersedia.
+Sistem harus mendukung akuisisi kekuatan sinyal WiFi dari tiga sumber independen (`SIMULATION`, `LAPTOP_LIVE`, `ARDUINO_LIVE`) melalui satu unified telemetry contract dan satu pipeline pemrosesan bersama:
+
+- **SIMULATION** (P0): Telemetri sintetis deterministik untuk pengembangan software dan pengujian otomatis.
+- **LAPTOP_LIVE** (P0): Pengukuran WiFi nyata dari adapter WiFi laptop Windows (`netsh wlan show interfaces`) tanpa memerlukan Arduino. Membutuhkan koneksi ke Access Point yang dapat diamati (hotspot laptop sendiri bukan link sensing mandiri).
+- **ARDUINO_LIVE** (P0): Pengukuran RSSI nyata dari sisi Linux Arduino UNO Q (`iw` / `/proc/net/wireless`) untuk integrasi hardware final.
 
 Requirements:
 
-- RSSI dalam dBm.
-- Timestamp.
-- Device ID.
-- Configurable sampling interval.
-- Error handling.
-- Data validity checking.
-
-Target awal sampling rate: 2–5 Hz jika didukung hardware.
-
-Sampling rate aktual wajib diukur dan ditampilkan.
+- RSSI langsung (`rssi_dbm`) dibedakan secara eksplisit dari RSSI estimasi (`estimated_rssi_dbm`).
+- Timestamp ISO-8601 UTC, `device_id`, `source`, `radio_link_id` (non-sensitif), `measurement_type`, `sample_seq`, dan status `valid`.
+- Configurable sampling interval (target 2–5 Hz jika didukung hardware; pada Windows `netsh` teramati ~1.58 Hz pada interval 500 ms dengan overhead proses ~122–248 ms).
+- Nilai RSSI numerik yang berulang identik dari polling yang sukses **tidak** otomatis dianggap sebagai *stale data*; pisahkan *fresh poll*, *repeated numeric RSSI*, *missing measurement*, *acquisition error*, dan *telemetry timeout*.
+- Tidak boleh mengalihkan sumber `LIVE` ke `SIMULATION` secara diam-diam atau mengganti pembacaan gagal dengan angka acak.
+- Pergantian sumber data wajib mereset buffer aktif, menonaktifkan Away Mode jika baseline tidak valid, dan menggunakan kalibrasi independen per `(source, device_id, radio_link_id)`.
 
 Acceptance Criteria:
 
-- Sistem menerima data RSSI nyata dari Arduino.
-- Data mempunyai timestamp yang valid.
-- Data yang gagal dibaca tidak digantikan dengan nilai acak.
-- Kesalahan pembacaan tidak menyebabkan aplikasi crash.
+- Sistem menerima telemetri terpadu dari `SIMULATION`, `LAPTOP_LIVE`, maupun `ARDUINO_LIVE`.
+- Data gagal baca ditandai `valid: false` dan tidak memicu crash atau nilai palsu.
+- Sampling rate aktual diukur dan ditampilkan di dashboard.
 
 ### FR-03 — Real-Time Signal Monitoring
 
@@ -813,12 +814,11 @@ Requirements:
 - Recalibration.
 - Invalid calibration handling.
 
-Default calibration duration: 60 seconds.
+Default calibration duration: minimum 60 seconds (maximum 120 seconds).
 
 Target minimum: 100 valid RSSI samples.
 
-Jika sample minimum belum terpenuhi, kalibrasi harus diperpanjang
-atau dinyatakan belum valid.
+Kalibrasi wajib memenuhi durasi minimum DAN jumlah sampel minimum. Jika belum terpenuhi pada 60 detik, kalibrasi diperpanjang otomatis hingga batas maksimum 120 detik atau melaporkan status *insufficient data*. Mode kalibrasi cepat (*quick demo*) hanya boleh diaktifkan secara eksplisit sebagai konfigurasi eksperimental berlabel. Baseline dipisahkan per `(source, device_id, radio_link_id)` dan kalibrasi laptop tidak boleh dipakai ulang untuk Arduino.
 
 Acceptance Criteria:
 
@@ -1185,18 +1185,19 @@ bahwa subset fitur yang lebih sederhana sudah mencukupi.
 
 ### 14.5 Initial Detection Configuration
 
-| Parameter                   | Initial Value |
-| --------------------------- | ------------- |
-| Sampling Interval           | 200–500 ms   |
-| Calibration Duration        | 60 seconds    |
-| Minimum Calibration Samples | 100           |
-| Rolling Window              | 5 seconds     |
-| Maximum Signal History      | 120 seconds   |
-| Motion Threshold            | 0.60          |
-| Anomaly Threshold           | 0.75          |
-| Alert Persistence           | 3 seconds     |
-| Alert Cooldown              | 15 seconds    |
-| Device Offline Timeout      | 5 seconds     |
+| Parameter                   | Initial Value                          |
+| --------------------------- | -------------------------------------- |
+| Sampling Interval           | 200–500 ms (terukur ~1.58 Hz di netsh) |
+| Calibration Min / Max       | 60 seconds / 120 seconds               |
+| Minimum Calibration Samples | 100 valid samples                      |
+| Rolling Feature Window      | 5 seconds (time-based, configurable)   |
+| Median Filter               | Configurable (default 3–5 samples/off) |
+| Maximum Signal History      | 120 seconds                            |
+| Motion Threshold            | 0.60                                   |
+| Anomaly Threshold           | 0.75                                   |
+| Alert Persistence           | 3 seconds (configurable)               |
+| Alert Cooldown              | 15 seconds                             |
+| Device Offline Timeout      | 5 seconds (monotonic timing)           |
 
 Nilai tersebut merupakan konfigurasi awal untuk development,
 bukan hasil penelitian atau parameter yang telah tervalidasi.
@@ -1268,7 +1269,8 @@ http://localhost:8000
 | GET    | /api/health            | Backend health              |
 | GET    | /api/status            | Current system status       |
 | GET    | /api/device            | Arduino device status       |
-| POST   | /api/telemetry         | Receive RSSI telemetry      |
+| POST   | /api/telemetry         | Receive unified RSSI telemetry |
+| POST   | /api/source            | Switch active data source      |
 | POST   | /api/calibration/start | Start calibration           |
 | POST   | /api/calibration/reset | Reset calibration           |
 | POST   | /api/security/arm      | Activate Away Mode          |
